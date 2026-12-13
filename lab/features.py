@@ -31,10 +31,20 @@ def supertrend(h, l, c, atr, mult=3.0):
     up, dn = hl2 - mult * atr, hl2 + mult * atr
     n = len(c)
     fu, fd, d = up.copy(), dn.copy(), np.ones(n)
+    if n < 2:
+        return d, np.where(d > 0, fu, fd)
+    # same recursion, on Python floats: the bars cannot be vectorised, but scalar indexing of numpy arrays
+    # inside the loop costs several times more than the arithmetic itself
+    ul, dl, cl = up.tolist(), dn.tolist(), c.tolist()
+    fl, gl, dl_ = [ul[0]] * n, [dl[0]] * n, [1.0] * n
     for i in range(1, n):
-        fu[i] = max(up[i], fu[i - 1]) if c[i - 1] > fu[i - 1] else up[i]
-        fd[i] = min(dn[i], fd[i - 1]) if c[i - 1] < fd[i - 1] else dn[i]
-        d[i] = 1 if c[i] > fd[i - 1] else -1 if c[i] < fu[i - 1] else d[i - 1]
+        cp, u, w = cl[i - 1], ul[i], dl[i]
+        pf, pg = fl[i - 1], gl[i - 1]
+        fl[i] = max(u, pf) if cp > pf else u
+        gl[i] = min(w, pg) if cp < pg else w
+        ci = cl[i]
+        dl_[i] = 1.0 if ci > pg else -1.0 if ci < pf else dl_[i - 1]
+    fu, fd, d = np.asarray(fl), np.asarray(gl), np.asarray(dl_)
     return d, np.where(d > 0, fu, fd)
 
 
@@ -42,14 +52,18 @@ def swings(h, l, k=2):
     """Fractal swing highs/lows, CONFIRMED k bars later: arrays hold the last confirmed level at each bar."""
     n = len(h)
     sh, sl = np.full(n, np.nan), np.full(n, np.nan)
-    last_h = last_l = np.nan
-    for i in range(2 * k, n):
-        j = i - k
-        if h[j] == h[j - k:i + 1].max():
-            last_h = h[j]
-        if l[j] == l[j - k:i + 1].min():
-            last_l = l[j]
-        sh[i], sl[i] = last_h, last_l
+    if n <= 2 * k:
+        return sh, sl
+    # bar j is a swing high when it equals the max of h[j-k : j+k+1]; that is confirmed at bar j+k, so the
+    # window maxima are one strided pass instead of a slice per bar
+    win = 2 * k + 1
+    is_h = h[k:n - k] == np.lib.stride_tricks.sliding_window_view(h, win).max(axis=1)
+    is_l = l[k:n - k] == np.lib.stride_tricks.sliding_window_view(l, win).min(axis=1)
+    pos = np.arange(n - 2 * k)
+    for src, flag, out in ((h, is_h, sh), (l, is_l, sl)):
+        last = np.where(flag, pos, -1)
+        np.maximum.accumulate(last, out=last)
+        out[2 * k:] = np.where(last >= 0, src[k + np.maximum(last, 0)], np.nan)
     return sh, sl
 
 
@@ -164,7 +178,15 @@ def build(df, daily, tf_min=5, index_feat=None, sign=1):
     cv = group_cum(v, day, "cumsum")
     piv = pd.DataFrame({"day": day, "k": k, "cv": cv}).pivot(index="day", columns="k", values="cv")
     avg = piv.rolling(10, min_periods=5).mean().shift(1)
-    f["rvol"] = np.array([avg.at[dd_, kk] if kk in avg.columns else np.nan for dd_, kk in zip(day, k)]) if len(piv) else np.full(len(c), np.nan)
+    if len(piv):
+        # one vectorised (day, bar-of-day) lookup instead of a per-bar .at call
+        ridx, cidx = avg.index.to_numpy(), avg.columns.to_numpy()
+        vals = avg.to_numpy()
+        rp = np.minimum(np.searchsorted(ridx, day), len(ridx) - 1)
+        cp = np.minimum(np.searchsorted(cidx, k), len(cidx) - 1)
+        f["rvol"] = np.where((ridx[rp] == day) & (cidx[cp] == k), vals[rp, cp], np.nan)
+    else:
+        f["rvol"] = np.full(len(c), np.nan)
     with np.errstate(invalid="ignore", divide="ignore"):
         f["rvol"] = cv / f["rvol"]
     f["vavg"] = pd.Series(v).rolling(20).mean().values

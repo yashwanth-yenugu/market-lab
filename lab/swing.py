@@ -219,15 +219,34 @@ STRATS = {
 EXITS = ["trail3", "ema20", "rr2_20", "rr3_40", "time5", "time10", "mr5"]
 
 
+_PY = {}
+
+
+def _py(f):
+    """The price arrays as Python lists, built once per feature dict: the exit walk reads them bar by bar,
+    and indexing a list costs a fraction of indexing a numpy array."""
+    hit = _PY.get(id(f))
+    if hit is not None and hit[0] is f:
+        return hit[1]
+    ls = {k: f[k].tolist() for k in ("o", "h", "l", "c", "atr", "sma5", "ema20")}
+    if len(_PY) >= 2:
+        _PY.clear()
+    _PY[id(f)] = (f, ls)
+    return ls
+
+
 def follow(f, ie, stop, mode):
     """Long from day ie's open. Returns (exit day, exit price, days)."""
-    o, h, l, c, atr = f["o"], f["h"], f["l"], f["c"], f["atr"]
+    py = _py(f)
+    o, h, l, c, atr = py["o"], py["h"], py["l"], py["c"], py["atr"]
     e = o[ie]
     r = e - stop
     n = f["n"]
     tgt = {"rr2_20": e + 2 * r, "rr3_40": e + 3 * r}.get(mode)
     maxd = {"rr2_20": 20, "rr3_40": 40, "time5": 5, "time10": 10, "mr5": 10, "trail3": 120, "ema20": 120}[mode]
     st, peak = stop, e
+    sma5 = py["sma5"] if mode == "mr5" else None
+    ema20 = py["ema20"] if mode == "ema20" else None
     for j in range(ie, min(n, ie + maxd)):
         if j > ie and o[j] <= st:
             return j, o[j]                      # gapped through the stop
@@ -235,9 +254,9 @@ def follow(f, ie, stop, mode):
             return j, st
         if tgt is not None and h[j] >= tgt:
             return j, max(tgt, o[j]) if j > ie else tgt
-        if mode == "mr5" and c[j] > f["sma5"][j]:
+        if sma5 is not None and c[j] > sma5[j]:
             return j, c[j]
-        if mode == "ema20" and c[j] < f["ema20"][j] and j > ie:
+        if ema20 is not None and c[j] < ema20[j] and j > ie:
             return j, c[j]
         if mode == "trail3":
             peak = max(peak, c[j])
@@ -255,30 +274,38 @@ def run_symbol(sym, nifty, start=260):
     d = d[d.volume > 0]
     d = d[~d.index.duplicated(keep="last")]
     f = features(d, nifty)
+    n = f["n"]
     bad = np.abs(np.nan_to_num(f["chg"])) > 35          # splits / bad prints
+    badc = np.concatenate(([0], np.cumsum(bad)))        # bad[a:b].any() becomes badc[b] - badc[a] > 0
+    o, date = f["o"].tolist(), f["date"]
     rows = []
     for name, (fn, kind) in STRATS.items():
         sig, stop = fn(f)
         sig = np.asarray(sig, bool)
         sig[:start] = False
+        idx = np.nonzero(sig)[0].tolist()
+        if not idx:
+            continue
+        stop = np.asarray(stop, float)
+        sl, fin = stop.tolist(), np.isfinite(stop).tolist()
         for mode in EXITS:
             if kind == "trend" and mode == "mr5":
                 continue
             busy = -1
-            for i in np.nonzero(sig)[0]:
+            for i in idx:
                 ie = i + 1
-                if ie >= f["n"] - 1 or ie <= busy or not np.isfinite(stop[i]):
+                if ie >= n - 1 or ie <= busy or not fin[i]:
                     continue
-                e = f["o"][ie]
-                r = e - stop[i]
-                if r <= 0 or r / e > 0.25 or bad[max(0, i - 5):ie + 1].any():
+                e = o[ie]
+                r = e - sl[i]
+                if r <= 0 or r / e > 0.25 or badc[ie + 1] - badc[max(0, i - 5)] > 0:
                     continue
-                j, px = follow(f, ie, stop[i], mode)
-                if bad[ie:j + 1].any():
+                j, px = follow(f, ie, sl[i], mode)
+                if badc[j + 1] - badc[ie] > 0:
                     continue
                 busy = j
                 g = (px - e) / e
-                rows.append((sym, name, mode, f["date"][ie], f["date"][j], j - ie + 1, g * 100, (g - COST) * 100, (g - COST) * e / r,
+                rows.append((sym, name, mode, date[ie], date[j], j - ie + 1, g * 100, (g - COST) * 100, (g - COST) * e / r,
                              r / e * 100, bool(f["mkt_up"][i]), float(f["rs63"][i]) if np.isfinite(f["rs63"][i]) else np.nan,
                              float(f["roc126"][i]) if np.isfinite(f["roc126"][i]) else np.nan, float(f["c"][i] * f["vavg"][i] / 1e7) if np.isfinite(f["vavg"][i]) else np.nan))
     return rows

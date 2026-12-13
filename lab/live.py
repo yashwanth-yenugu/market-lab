@@ -58,6 +58,24 @@ def daily(sym):
     return B.load(sym, "1d")
 
 
+_IX = {}
+
+
+def _index_context(tf):
+    """The index's features for one timeframe. Every stock chart asks for them, and they depend only on the
+    index bars, so they are kept for as long as bars()/daily() hand back the same frames."""
+    n, d = bars("NIFTY", tf), daily("NIFTY")
+    hit = _IX.get(tf)
+    if hit is not None and hit[0] is n and hit[1] is d:
+        return hit[2]
+    tfm = TFMIN[tf]
+    nf = F.build(n, d, tfm, None, 1)
+    nfm = F.build(F.mirror(n), F.mirror(d), tfm, None, -1)
+    ix = (F.index_context(nf), F.index_context(nfm))
+    _IX[tf] = (n, d, ix)
+    return ix
+
+
 def _features(sym, tf):
     df = bars(sym, tf)
     if df is None or len(df) < 60:
@@ -66,10 +84,7 @@ def _features(sym, tf):
     ix = None
     if sym != "NIFTY" and sym not in B.INDICES:
         try:
-            n = bars("NIFTY", tf)
-            nf = F.build(n, daily("NIFTY"), tfm, None, 1)
-            nfm = F.build(F.mirror(n), F.mirror(daily("NIFTY")), tfm, None, -1)
-            ix = (F.index_context(nf), F.index_context(nfm))
+            ix = _index_context(tf)
         except Exception:
             ix = None
     dly = daily(sym)
