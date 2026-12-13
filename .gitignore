@@ -7,3 +7,6 @@ data/
 settings.json
 secrets.json
 .env
+.bench_cache/
+native/libswing.so
+native/swing.dll

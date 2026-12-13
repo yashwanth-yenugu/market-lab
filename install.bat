@@ -33,6 +33,31 @@ echo [2/4] Installing the libraries (numpy, pandas, tzdata, websocket-client)...
 if errorlevel 1 goto :fail
 
 echo.
+echo [2b/4] C++ compiler for the backtest kernel (native\swing.cpp)...
+set "GXX="
+for /f "delims=" %%P in ('where g++ 2^>nul') do if not defined GXX set "GXX=%%P"
+if defined GXX goto :havecxx
+echo   No C++ compiler found - installing MinGW with winget...
+winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e --accept-package-agreements --accept-source-agreements >nul 2>nul
+for /f "delims=" %%P in ('dir /b /s "%LOCALAPPDATA%\Microsoft\WinGet\Packages\*g++.exe" 2^>nul') do if not defined GXX set "GXX=%%P"
+if not defined GXX goto :nocxx
+
+:havecxx
+echo   C++ compiler: %GXX%
+"%GXX%" -O3 -std=c++17 -shared -o native\swing.dll native\swing.cpp
+if errorlevel 1 goto :fail
+echo   C++ backtest kernel: built (native\swing.dll)
+goto :afterbuild
+
+:nocxx
+echo.
+echo  Could not find or install a C++ compiler (g++).
+echo  Install MinGW-w64 or MSYS2 g++, then run install.bat again.
+goto :fail
+
+:afterbuild
+
+echo.
 echo [3/4] Downloading price history and running the backtest (10-20 min, keep this window open)...
 if not exist data mkdir data
 ".venv\Scripts\python.exe" -m lab.setup

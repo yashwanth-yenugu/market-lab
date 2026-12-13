@@ -1,7 +1,13 @@
 """Swing (multi-day, delivery) backtest on 5 years of daily bars. Signal at a day's close, entry at the next
 day's open, stop set before entry, exits checked day by day (a gap through the stop fills at the open),
 full delivery costs. Only trades in the trend's direction (longs in an uptrend: delivery cannot short)."""
+import ctypes
 import multiprocessing as mp
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -219,15 +225,34 @@ STRATS = {
 EXITS = ["trail3", "ema20", "rr2_20", "rr3_40", "time5", "time10", "mr5"]
 
 
+_PY = {}
+
+
+def _py(f):
+    """The price arrays as Python lists, built once per feature dict: the exit walk reads them bar by bar,
+    and indexing a list costs a fraction of indexing a numpy array."""
+    hit = _PY.get(id(f))
+    if hit is not None and hit[0] is f:
+        return hit[1]
+    ls = {k: f[k].tolist() for k in ("o", "h", "l", "c", "atr", "sma5", "ema20")}
+    if len(_PY) >= 2:
+        _PY.clear()
+    _PY[id(f)] = (f, ls)
+    return ls
+
+
 def follow(f, ie, stop, mode):
     """Long from day ie's open. Returns (exit day, exit price, days)."""
-    o, h, l, c, atr = f["o"], f["h"], f["l"], f["c"], f["atr"]
+    py = _py(f)
+    o, h, l, c, atr = py["o"], py["h"], py["l"], py["c"], py["atr"]
     e = o[ie]
     r = e - stop
     n = f["n"]
     tgt = {"rr2_20": e + 2 * r, "rr3_40": e + 3 * r}.get(mode)
     maxd = {"rr2_20": 20, "rr3_40": 40, "time5": 5, "time10": 10, "mr5": 10, "trail3": 120, "ema20": 120}[mode]
     st, peak = stop, e
+    sma5 = py["sma5"] if mode == "mr5" else None
+    ema20 = py["ema20"] if mode == "ema20" else None
     for j in range(ie, min(n, ie + maxd)):
         if j > ie and o[j] <= st:
             return j, o[j]                      # gapped through the stop
@@ -235,9 +260,9 @@ def follow(f, ie, stop, mode):
             return j, st
         if tgt is not None and h[j] >= tgt:
             return j, max(tgt, o[j]) if j > ie else tgt
-        if mode == "mr5" and c[j] > f["sma5"][j]:
+        if sma5 is not None and c[j] > sma5[j]:
             return j, c[j]
-        if mode == "ema20" and c[j] < f["ema20"][j] and j > ie:
+        if ema20 is not None and c[j] < ema20[j] and j > ie:
             return j, c[j]
         if mode == "trail3":
             peak = max(peak, c[j])
@@ -248,6 +273,102 @@ def follow(f, ie, stop, mode):
     return j, c[j]
 
 
+_NATIVE = None
+
+
+def _build_library(src):
+    """A library built next to the source wins; otherwise compile swing.cpp once into the temp dir, keyed by its
+    modification time. Returns None when no compiler is available or the build fails."""
+    suffix = ".dll" if os.name == "nt" else ".so"
+    prebuilt = src.with_name(("swing" if os.name == "nt" else "libswing") + suffix)
+    if prebuilt.exists():
+        return prebuilt
+    if not src.exists():
+        return None
+    out = Path(tempfile.gettempdir()) / f"marketlab-swing-{src.stat().st_mtime_ns}{suffix}"
+    if out.exists():
+        return out
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+    if not cxx:
+        return None
+    flags = [cxx, "-O3", "-std=c++17", "-shared"] + ([] if os.name == "nt" else ["-fPIC"])
+    try:
+        subprocess.run(flags + ["-o", str(out), str(src)], check=True, capture_output=True, timeout=180)
+    except Exception:
+        return None
+    return out
+
+
+def _native():
+    """The C++ kernel (native/swing.cpp). Built on first use and cached by source mtime; the backtest cannot run
+    without it, so a missing compiler or a failed build is an error, not a silent slowdown."""
+    global _NATIVE
+    if _NATIVE is not None:
+        return _NATIVE
+    src = Path(__file__).resolve().parent.parent / "native" / "swing.cpp"
+    path = _build_library(src)
+    if path is None:
+        raise RuntimeError(
+            "the C++ backtest kernel is required but could not be built from native/swing.cpp. "
+            "Install a C++ compiler (g++ or clang++) and run `bash native/build.sh` (Windows: install MinGW "
+            "and build native\\swing.dll), then start the backtest again.")
+    try:
+        lib = ctypes.CDLL(str(path))
+    except OSError as e:
+        raise RuntimeError(f"the C++ backtest kernel at {path} could not be loaded: {e}") from e
+    P = ctypes.POINTER
+    lib.swing_run_all.restype = ctypes.c_int
+    lib.swing_run_all.argtypes = [ctypes.c_int,
+                                  P(ctypes.c_double), P(ctypes.c_double), P(ctypes.c_double), P(ctypes.c_double),
+                                  P(ctypes.c_double), P(ctypes.c_double), P(ctypes.c_double),
+                                  P(ctypes.c_double), P(ctypes.c_double), P(ctypes.c_double),
+                                  P(ctypes.c_uint8), P(ctypes.c_int),
+                                  P(ctypes.c_int), ctypes.c_int, P(ctypes.c_double),
+                                  P(ctypes.c_int), ctypes.c_int, ctypes.c_double, ctypes.c_int,
+                                  P(ctypes.c_double), ctypes.c_int]
+    _NATIVE = lib
+    return lib
+
+
+def _run_native(sym, f, lib, start=260):
+    """The exit stage in C++: the same arrays, walked by native/swing.cpp instead of Python."""
+    n = f["n"]
+    badc = np.concatenate(([0], np.cumsum(np.abs(np.nan_to_num(f["chg"])) > 35))).astype(np.int32)
+    keys = ("o", "h", "l", "c", "atr", "sma5", "ema20", "vavg", "roc126", "rs63")
+    dbl = {k: np.ascontiguousarray(f[k], dtype=np.float64) for k in keys}
+    mkt = np.ascontiguousarray(f["mkt_up"].astype(np.uint8))
+    date = f["date"]
+    P = ctypes.POINTER
+    args = [dbl[k].ctypes.data_as(P(ctypes.c_double)) for k in keys]
+    pu = mkt.ctypes.data_as(P(ctypes.c_uint8))
+    pi = badc.ctypes.data_as(P(ctypes.c_int))
+    out = np.empty((max(1, n) * 7, 12), dtype=np.float64)
+    po = out.ctypes.data_as(P(ctypes.c_double))
+    rows = []
+    for name, (fn, kind) in STRATS.items():
+        sig, stop = fn(f)
+        sig = np.asarray(sig, bool)
+        sig[:start] = False
+        idx = np.nonzero(sig)[0]
+        if not len(idx):
+            continue
+        m = len(idx)
+        idx_i = np.ascontiguousarray(idx, dtype=np.int32)
+        st = np.ascontiguousarray(stop, dtype=np.float64)
+        modes = [mode for mode, ex in enumerate(EXITS) if not (kind == "trend" and ex == "mr5")]
+        modes_i = np.ascontiguousarray(modes, dtype=np.int32)
+        pidx, pstop = idx_i.ctypes.data_as(P(ctypes.c_int)), st.ctypes.data_as(P(ctypes.c_double))
+        pmode = modes_i.ctypes.data_as(P(ctypes.c_int))
+        k = lib.swing_run_all(n, *args, pu, pi, pidx, m, pstop, pmode, len(modes), COST, start, po, m * len(modes))
+        if not k:
+            continue
+        c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11 = out[:k].T.tolist()
+        rows.extend(zip([sym] * k, [name] * k, [EXITS[int(x)] for x in c0],
+                        [date[int(x)] for x in c1], [date[int(x)] for x in c2],
+                        map(int, c3), c4, c5, c6, c7, map(lambda v: v != 0.0, c8), c9, c10, c11))
+    return rows
+
+
 def run_symbol(sym, nifty, start=260):
     d = B.load(sym, "1d")
     if d is None or len(d) < 400:
@@ -255,33 +376,7 @@ def run_symbol(sym, nifty, start=260):
     d = d[d.volume > 0]
     d = d[~d.index.duplicated(keep="last")]
     f = features(d, nifty)
-    bad = np.abs(np.nan_to_num(f["chg"])) > 35          # splits / bad prints
-    rows = []
-    for name, (fn, kind) in STRATS.items():
-        sig, stop = fn(f)
-        sig = np.asarray(sig, bool)
-        sig[:start] = False
-        for mode in EXITS:
-            if kind == "trend" and mode == "mr5":
-                continue
-            busy = -1
-            for i in np.nonzero(sig)[0]:
-                ie = i + 1
-                if ie >= f["n"] - 1 or ie <= busy or not np.isfinite(stop[i]):
-                    continue
-                e = f["o"][ie]
-                r = e - stop[i]
-                if r <= 0 or r / e > 0.25 or bad[max(0, i - 5):ie + 1].any():
-                    continue
-                j, px = follow(f, ie, stop[i], mode)
-                if bad[ie:j + 1].any():
-                    continue
-                busy = j
-                g = (px - e) / e
-                rows.append((sym, name, mode, f["date"][ie], f["date"][j], j - ie + 1, g * 100, (g - COST) * 100, (g - COST) * e / r,
-                             r / e * 100, bool(f["mkt_up"][i]), float(f["rs63"][i]) if np.isfinite(f["rs63"][i]) else np.nan,
-                             float(f["roc126"][i]) if np.isfinite(f["roc126"][i]) else np.nan, float(f["c"][i] * f["vavg"][i] / 1e7) if np.isfinite(f["vavg"][i]) else np.nan))
-    return rows
+    return _run_native(sym, f, _native(), start)
 
 
 COLS = ["sym", "strat", "exit", "d_in", "d_out", "days", "gross", "net", "R", "risk", "mkt_up", "rs63", "roc126", "val_cr"]

@@ -263,14 +263,25 @@ def double_bottom(f):
     """Two swing lows within 0.3 ATR, then a close through the high between them."""
     h, l, c, atr, day = f["h"], f["l"], f["c"], f["atr"], f["day"]
     swl, swh = f["swl"], f["swh"]
-    sig, stop = np.zeros(f["n"], bool), np.full(f["n"], np.nan)
+    n = f["n"]
+    sig, stop = np.zeros(n, bool), np.full(n, np.nan)
+    if n < 2:
+        return sig, stop
+    # A bar can only change the state (new swing low) or fire (close through the last swing high), so the
+    # loop visits those bars alone instead of every bar with two np.isfinite calls each.
+    new_low = np.zeros(n, bool)
+    new_low[1:] = np.isfinite(swl[1:]) & (swl[1:] != swl[:-1])
+    cross = np.zeros(n, bool)
+    cross[1:] = np.isfinite(swh[1:]) & (c[1:] > swh[1:]) & (c[:-1] <= swh[1:])
+    nl, cr = new_low.tolist(), cross.tolist()
+    sl_, sh_, at, dy = swl.tolist(), swh.tolist(), atr.tolist(), day.tolist()
     lows = []
-    for i in range(1, f["n"]):
-        if np.isfinite(swl[i]) and swl[i] != swl[i - 1]:
-            lows = [x for x in lows if day[x[1]] == day[i]][-1:] + [(swl[i], i)]
-        if len(lows) == 2 and abs(lows[0][0] - lows[1][0]) < 0.3 * atr[i] and np.isfinite(swh[i]) \
-                and c[i] > swh[i] and c[i - 1] <= swh[i] and swh[i] > max(lows[0][0], lows[1][0]) + 0.5 * atr[i]:
-            sig[i], stop[i] = True, min(lows[0][0], lows[1][0]) - 0.1 * atr[i]
+    for i in np.nonzero(new_low | cross)[0].tolist():
+        if nl[i]:
+            lows = [x for x in lows if dy[x[1]] == dy[i]][-1:] + [(sl_[i], i)]
+        if len(lows) == 2 and abs(lows[0][0] - lows[1][0]) < 0.3 * at[i] and cr[i] \
+                and sh_[i] > max(lows[0][0], lows[1][0]) + 0.5 * at[i]:
+            sig[i], stop[i] = True, min(lows[0][0], lows[1][0]) - 0.1 * at[i]
             lows = []
     return sig, stop
 

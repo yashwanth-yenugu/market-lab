@@ -104,7 +104,8 @@ same panel at any time.
 
 ## Install (once)
 You need **Python 3.10 or newer** ([python.org/downloads](https://www.python.org/downloads/); on Windows tick
-"Add Python to PATH").
+"Add Python to PATH"). A C++ compiler (`g++` or `clang++`) is needed for the backtest: `install.sh` installs it with
+your package manager when it is missing, and on Windows `install.bat` installs MinGW with `winget`.
 
 **Mac / Linux**
 ```bash
@@ -117,8 +118,9 @@ bash install.sh
 `install.bat`.
 
 The installer creates a private Python environment inside the folder, installs four libraries (numpy, pandas,
-tzdata, websocket-client), downloads about 5 years of daily prices for ~520 NSE stocks and indices, and runs the
-backtest. It takes 10-20 minutes the first time.
+tzdata, websocket-client), builds the small C++ kernel the backtest runs on (it installs g++ when you do not
+already have a C++ compiler; on Windows it uses MinGW and `winget`), downloads about 5 years of daily prices for
+~520 NSE stocks and indices, and runs the backtest. It takes 10-20 minutes the first time.
 
 ## Run
 - Mac / Linux: `bash run.sh`

@@ -34,13 +34,23 @@ def swings(df, n=3):
     """Fractal pivots: a high higher than the n bars each side (and the mirror for lows).
     A pivot is only known n bars later, so `confirmed_at` is when it could be traded."""
     h, l = df["high"].values, df["low"].values
-    out = []
-    for i in range(n, len(df) - n):
-        if h[i] == h[i - n:i + n + 1].max():
-            out.append((df.index[i], "H", float(h[i]), df.index[i + n]))
-        if l[i] == l[i - n:i + n + 1].min():
-            out.append((df.index[i], "L", float(l[i]), df.index[i + n]))
-    return pd.DataFrame(out, columns=["time", "kind", "price", "confirmed_at"])
+    cols = ["time", "kind", "price", "confirmed_at"]
+    m = len(df) - 2 * n
+    if m <= 0:
+        return pd.DataFrame([], columns=cols)
+    # bar i is a pivot when it equals the max/min of the 2n+1 bars around it: one strided pass instead of a
+    # slice per bar, then a walk over the pivots alone (highs before lows, as before)
+    win = 2 * n + 1
+    is_h = h[n:len(df) - n] == np.lib.stride_tricks.sliding_window_view(h, win).max(axis=1)
+    is_l = l[n:len(df) - n] == np.lib.stride_tricks.sliding_window_view(l, win).min(axis=1)
+    idx, out = df.index, []
+    for k in np.nonzero(is_h | is_l)[0].tolist():
+        i = k + n
+        if is_h[k]:
+            out.append((idx[i], "H", float(h[i]), idx[i + n]))
+        if is_l[k]:
+            out.append((idx[i], "L", float(l[i]), idx[i + n]))
+    return pd.DataFrame(out, columns=cols)
 
 
 def label_swings(sw):
@@ -69,23 +79,26 @@ def structure_events(df, sw):
     hi = lo = None
     used_hi = used_lo = None
     sw = sw.sort_values("confirmed_at")
-    j = 0
+    # the swing table is read once: taking a column and .iloc out of it on every bar cost more than the walk
+    conf, kinds = sw["confirmed_at"].tolist(), sw["kind"].tolist()
+    s_time, s_price = sw["time"].tolist(), sw["price"].tolist()
+    n = len(conf)
     times, closes = df.index, df["close"].values
+    j = 0
     for i, t in enumerate(times):
-        while j < len(sw) and sw["confirmed_at"].iloc[j] <= t:
-            r = sw.iloc[j]
-            if r["kind"] == "H":
-                hi = r
+        while j < n and conf[j] <= t:
+            if kinds[j] == "H":
+                hi = (s_price[j], s_time[j])
             else:
-                lo = r
+                lo = (s_price[j], s_time[j])
             j += 1
         c = closes[i]
-        if hi is not None and c > hi["price"] and used_hi is not hi["time"]:
-            events.append((t, "CHoCH" if trend < 0 else "BOS", "bull", hi["price"]))
-            trend, used_hi = 1, hi["time"]
-        elif lo is not None and c < lo["price"] and used_lo is not lo["time"]:
-            events.append((t, "CHoCH" if trend > 0 else "BOS", "bear", lo["price"]))
-            trend, used_lo = -1, lo["time"]
+        if hi is not None and c > hi[0] and used_hi is not hi[1]:
+            events.append((t, "CHoCH" if trend < 0 else "BOS", "bull", hi[0]))
+            trend, used_hi = 1, hi[1]
+        elif lo is not None and c < lo[0] and used_lo is not lo[1]:
+            events.append((t, "CHoCH" if trend > 0 else "BOS", "bear", lo[0]))
+            trend, used_lo = -1, lo[1]
     return pd.DataFrame(events, columns=["time", "type", "dir", "level"]), trend
 
 
@@ -99,19 +112,20 @@ def zones(df, sw, max_zones=8):
     end = df.index[-1]
     span = (end - df.index[0]).total_seconds() or 1
     pts = sw.sort_values("price")
-    clusters, cur = [], [pts.iloc[0]]
-    for _, r in pts.iloc[1:].iterrows():
+    p_price, p_time = pts["price"].tolist(), pts["time"].tolist()
+    clusters, cur = [], [(p_price[0], p_time[0])]
+    for p, t in zip(p_price[1:], p_time[1:]):
         # chain neighbours within half an ATR, but never let one zone grow past one ATR wide
-        if r["price"] - cur[-1]["price"] <= a * 0.5 and r["price"] - cur[0]["price"] <= a:
-            cur.append(r)
+        if p - cur[-1][0] <= a * 0.5 and p - cur[0][0] <= a:
+            cur.append((p, t))
         else:
             clusters.append(cur)
-            cur = [r]
+            cur = [(p, t)]
     clusters.append(cur)
     out = []
     for c in clusters:
-        ps = [r["price"] for r in c]
-        recency = max(1 - (end - r["time"]).total_seconds() / span for r in c)
+        ps = [r[0] for r in c]
+        recency = max(1 - (end - r[1]).total_seconds() / span for r in c)
         score = len(c) + 2 * recency
         mid = float(np.mean(ps))
         out.append({"low": round(float(min(ps)), 2), "high": round(float(max(ps)), 2), "mid": round(mid, 2),
