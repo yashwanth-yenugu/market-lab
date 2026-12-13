@@ -1,7 +1,13 @@
 """Swing (multi-day, delivery) backtest on 5 years of daily bars. Signal at a day's close, entry at the next
 day's open, stop set before entry, exits checked day by day (a gap through the stop fills at the open),
 full delivery costs. Only trades in the trend's direction (longs in an uptrend: delivery cannot short)."""
+import ctypes
 import multiprocessing as mp
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -267,6 +273,99 @@ def follow(f, ie, stop, mode):
     return j, c[j]
 
 
+_NATIVE = None
+
+
+def _build_library(src):
+    """A library built next to the source wins; otherwise compile swing.cpp once into the temp dir, keyed by its
+    modification time. No compiler (or Windows) means no kernel and the Python path runs instead."""
+    prebuilt = src.with_name("swing.dll" if os.name == "nt" else "libswing.so")
+    if prebuilt.exists():
+        return prebuilt
+    if os.name == "nt" or not src.exists():
+        return None
+    out = Path(tempfile.gettempdir()) / f"marketlab-swing-{src.stat().st_mtime_ns}.so"
+    if out.exists():
+        return out
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+    if not cxx:
+        return None
+    try:
+        subprocess.run([cxx, "-O3", "-std=c++17", "-shared", "-fPIC", "-o", str(out), str(src)],
+                       check=True, capture_output=True, timeout=180)
+    except Exception:
+        return None
+    return out
+
+
+def _native():
+    """The optional C++ kernel (native/swing.cpp, built by native/build.sh). Without it the Python path runs."""
+    global _NATIVE
+    if _NATIVE is not None:
+        return _NATIVE or None
+    src = Path(__file__).resolve().parent.parent / "native" / "swing.cpp"
+    lib = _build_library(src)
+    if lib is None:
+        _NATIVE = False
+        return None
+    try:
+        lib = ctypes.CDLL(str(lib))
+    except OSError:
+        _NATIVE = False
+        return None
+    P = ctypes.POINTER
+    lib.swing_run_all.restype = ctypes.c_int
+    lib.swing_run_all.argtypes = [ctypes.c_int,
+                                  P(ctypes.c_double), P(ctypes.c_double), P(ctypes.c_double), P(ctypes.c_double),
+                                  P(ctypes.c_double), P(ctypes.c_double), P(ctypes.c_double),
+                                  P(ctypes.c_double), P(ctypes.c_double), P(ctypes.c_double),
+                                  P(ctypes.c_uint8), P(ctypes.c_int),
+                                  P(ctypes.c_int), ctypes.c_int, P(ctypes.c_double),
+                                  P(ctypes.c_int), ctypes.c_int, ctypes.c_double, ctypes.c_int,
+                                  P(ctypes.c_double), ctypes.c_int]
+    _NATIVE = lib
+    return lib
+
+
+def _run_native(sym, f, lib, start=260):
+    """The exit stage in C++: the same arrays, walked by native/swing.cpp instead of Python."""
+    n = f["n"]
+    badc = np.concatenate(([0], np.cumsum(np.abs(np.nan_to_num(f["chg"])) > 35))).astype(np.int32)
+    keys = ("o", "h", "l", "c", "atr", "sma5", "ema20", "vavg", "roc126", "rs63")
+    dbl = {k: np.ascontiguousarray(f[k], dtype=np.float64) for k in keys}
+    mkt = np.ascontiguousarray(f["mkt_up"].astype(np.uint8))
+    date = f["date"]
+    P = ctypes.POINTER
+    args = [dbl[k].ctypes.data_as(P(ctypes.c_double)) for k in keys]
+    pu = mkt.ctypes.data_as(P(ctypes.c_uint8))
+    pi = badc.ctypes.data_as(P(ctypes.c_int))
+    out = np.empty((max(1, n) * 7, 12), dtype=np.float64)
+    po = out.ctypes.data_as(P(ctypes.c_double))
+    rows = []
+    for name, (fn, kind) in STRATS.items():
+        sig, stop = fn(f)
+        sig = np.asarray(sig, bool)
+        sig[:start] = False
+        idx = np.nonzero(sig)[0]
+        if not len(idx):
+            continue
+        m = len(idx)
+        idx_i = np.ascontiguousarray(idx, dtype=np.int32)
+        st = np.ascontiguousarray(stop, dtype=np.float64)
+        modes = [mode for mode, ex in enumerate(EXITS) if not (kind == "trend" and ex == "mr5")]
+        modes_i = np.ascontiguousarray(modes, dtype=np.int32)
+        pidx, pstop = idx_i.ctypes.data_as(P(ctypes.c_int)), st.ctypes.data_as(P(ctypes.c_double))
+        pmode = modes_i.ctypes.data_as(P(ctypes.c_int))
+        k = lib.swing_run_all(n, *args, pu, pi, pidx, m, pstop, pmode, len(modes), COST, start, po, m * len(modes))
+        if not k:
+            continue
+        c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11 = out[:k].T.tolist()
+        rows.extend(zip([sym] * k, [name] * k, [EXITS[int(x)] for x in c0],
+                        [date[int(x)] for x in c1], [date[int(x)] for x in c2],
+                        map(int, c3), c4, c5, c6, c7, map(lambda v: v != 0.0, c8), c9, c10, c11))
+    return rows
+
+
 def run_symbol(sym, nifty, start=260):
     d = B.load(sym, "1d")
     if d is None or len(d) < 400:
@@ -274,6 +373,13 @@ def run_symbol(sym, nifty, start=260):
     d = d[d.volume > 0]
     d = d[~d.index.duplicated(keep="last")]
     f = features(d, nifty)
+    lib = _native()
+    if lib is not None:
+        return _run_native(sym, f, lib, start)
+    return _run_python(sym, f, start)
+
+
+def _run_python(sym, f, start=260):
     n = f["n"]
     bad = np.abs(np.nan_to_num(f["chg"])) > 35          # splits / bad prints
     badc = np.concatenate(([0], np.cumsum(bad)))        # bad[a:b].any() becomes badc[b] - badc[a] > 0
