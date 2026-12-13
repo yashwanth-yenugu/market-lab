@@ -278,21 +278,22 @@ _NATIVE = None
 
 def _build_library(src):
     """A library built next to the source wins; otherwise compile swing.cpp once into the temp dir, keyed by its
-    modification time. No compiler (or Windows) means no kernel and the Python path runs instead."""
-    prebuilt = src.with_name("swing.dll" if os.name == "nt" else "libswing.so")
+    modification time. No compiler means no kernel and the Python path runs instead."""
+    suffix = ".dll" if os.name == "nt" else ".so"
+    prebuilt = src.with_name(("swing" if os.name == "nt" else "libswing") + suffix)
     if prebuilt.exists():
         return prebuilt
-    if os.name == "nt" or not src.exists():
+    if not src.exists():
         return None
-    out = Path(tempfile.gettempdir()) / f"marketlab-swing-{src.stat().st_mtime_ns}.so"
+    out = Path(tempfile.gettempdir()) / f"marketlab-swing-{src.stat().st_mtime_ns}{suffix}"
     if out.exists():
         return out
     cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
     if not cxx:
         return None
+    flags = [cxx, "-O3", "-std=c++17", "-shared"] + ([] if os.name == "nt" else ["-fPIC"])
     try:
-        subprocess.run([cxx, "-O3", "-std=c++17", "-shared", "-fPIC", "-o", str(out), str(src)],
-                       check=True, capture_output=True, timeout=180)
+        subprocess.run(flags + ["-o", str(out), str(src)], check=True, capture_output=True, timeout=180)
     except Exception:
         return None
     return out

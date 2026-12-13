@@ -33,6 +33,24 @@ echo [2/4] Installing the libraries (numpy, pandas, tzdata, websocket-client)...
 if errorlevel 1 goto :fail
 
 echo.
+echo Optional: the C++ backtest kernel (native\swing.cpp). Without a compiler the Python path runs.
+where g++ >nul 2>nul
+if errorlevel 1 goto :nocxx
+g++ -O3 -std=c++17 -shared -o native\swing.dll native\swing.cpp
+if errorlevel 1 goto :nobuild
+echo   Built native\swing.dll
+goto :afterbuild
+
+:nocxx
+echo   No C++ compiler found - the Python path will be used.
+goto :afterbuild
+
+:nobuild
+echo   Build failed - the Python path will be used.
+
+:afterbuild
+
+echo.
 echo [3/4] Downloading price history and running the backtest (10-20 min, keep this window open)...
 if not exist data mkdir data
 ".venv\Scripts\python.exe" -m lab.setup
