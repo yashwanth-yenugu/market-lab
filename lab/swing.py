@@ -278,7 +278,7 @@ _NATIVE = None
 
 def _build_library(src):
     """A library built next to the source wins; otherwise compile swing.cpp once into the temp dir, keyed by its
-    modification time. No compiler means no kernel and the Python path runs instead."""
+    modification time. Returns None when no compiler is available or the build fails."""
     suffix = ".dll" if os.name == "nt" else ".so"
     prebuilt = src.with_name(("swing" if os.name == "nt" else "libswing") + suffix)
     if prebuilt.exists():
@@ -300,20 +300,22 @@ def _build_library(src):
 
 
 def _native():
-    """The optional C++ kernel (native/swing.cpp, built by native/build.sh). Without it the Python path runs."""
+    """The C++ kernel (native/swing.cpp). Built on first use and cached by source mtime; the backtest cannot run
+    without it, so a missing compiler or a failed build is an error, not a silent slowdown."""
     global _NATIVE
     if _NATIVE is not None:
-        return _NATIVE or None
+        return _NATIVE
     src = Path(__file__).resolve().parent.parent / "native" / "swing.cpp"
-    lib = _build_library(src)
-    if lib is None:
-        _NATIVE = False
-        return None
+    path = _build_library(src)
+    if path is None:
+        raise RuntimeError(
+            "the C++ backtest kernel is required but could not be built from native/swing.cpp. "
+            "Install a C++ compiler (g++ or clang++) and run `bash native/build.sh` (Windows: install MinGW "
+            "and build native\\swing.dll), then start the backtest again.")
     try:
-        lib = ctypes.CDLL(str(lib))
-    except OSError:
-        _NATIVE = False
-        return None
+        lib = ctypes.CDLL(str(path))
+    except OSError as e:
+        raise RuntimeError(f"the C++ backtest kernel at {path} could not be loaded: {e}") from e
     P = ctypes.POINTER
     lib.swing_run_all.restype = ctypes.c_int
     lib.swing_run_all.argtypes = [ctypes.c_int,
@@ -374,48 +376,7 @@ def run_symbol(sym, nifty, start=260):
     d = d[d.volume > 0]
     d = d[~d.index.duplicated(keep="last")]
     f = features(d, nifty)
-    lib = _native()
-    if lib is not None:
-        return _run_native(sym, f, lib, start)
-    return _run_python(sym, f, start)
-
-
-def _run_python(sym, f, start=260):
-    n = f["n"]
-    bad = np.abs(np.nan_to_num(f["chg"])) > 35          # splits / bad prints
-    badc = np.concatenate(([0], np.cumsum(bad)))        # bad[a:b].any() becomes badc[b] - badc[a] > 0
-    o, date = f["o"].tolist(), f["date"]
-    rows = []
-    for name, (fn, kind) in STRATS.items():
-        sig, stop = fn(f)
-        sig = np.asarray(sig, bool)
-        sig[:start] = False
-        idx = np.nonzero(sig)[0].tolist()
-        if not idx:
-            continue
-        stop = np.asarray(stop, float)
-        sl, fin = stop.tolist(), np.isfinite(stop).tolist()
-        for mode in EXITS:
-            if kind == "trend" and mode == "mr5":
-                continue
-            busy = -1
-            for i in idx:
-                ie = i + 1
-                if ie >= n - 1 or ie <= busy or not fin[i]:
-                    continue
-                e = o[ie]
-                r = e - sl[i]
-                if r <= 0 or r / e > 0.25 or badc[ie + 1] - badc[max(0, i - 5)] > 0:
-                    continue
-                j, px = follow(f, ie, sl[i], mode)
-                if badc[j + 1] - badc[ie] > 0:
-                    continue
-                busy = j
-                g = (px - e) / e
-                rows.append((sym, name, mode, date[ie], date[j], j - ie + 1, g * 100, (g - COST) * 100, (g - COST) * e / r,
-                             r / e * 100, bool(f["mkt_up"][i]), float(f["rs63"][i]) if np.isfinite(f["rs63"][i]) else np.nan,
-                             float(f["roc126"][i]) if np.isfinite(f["roc126"][i]) else np.nan, float(f["c"][i] * f["vavg"][i] / 1e7) if np.isfinite(f["vavg"][i]) else np.nan))
-    return rows
+    return _run_native(sym, f, _native(), start)
 
 
 COLS = ["sym", "strat", "exit", "d_in", "d_out", "days", "gross", "net", "R", "risk", "mkt_up", "rs63", "roc126", "val_cr"]

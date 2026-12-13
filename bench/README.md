@@ -24,12 +24,12 @@ fast-anything prepare --native --focus 'sm/structure.py::[workload]'
 fast-anything verify --attempt a1
 ```
 
-## Optional C++ kernel
+## C++ kernel
 
 `native/swing.cpp` ports the swing backtest's exit stage (the walk in `lab/swing.py::follow` plus the per-signal
-loop) to C++ and is called through `ctypes`, with no serialisation step. `lab/swing.py` builds it once into the
-temp directory on first use (cached by source mtime) and falls back to the Python path when no C++ compiler is
-available, so nothing is required to run the project.
+loop) to C++ and is called through `ctypes`, with no serialisation step. The backtest requires it: `install.sh` /
+`install.bat` install a C++ compiler and build `native/libswing.so` (Windows: `native\swing.dll`), and
+`lab/swing.py` rebuilds it once into the temp directory, cached by source mtime, if the library is missing.
 
 ```sh
 bash native/build.sh          # optional: build native/libswing.so yourself
